@@ -1,111 +1,137 @@
-import sys
-import os
+import ctypes
 import datetime
 import itertools
 import string
+import threading
+import time
 
-import pyauto
-from keyhac import *
-from time import time
+from keyhac import (
+    ApplicationsSource, BrowserTabsSource, Candidate, CandidateSource,
+    ChooserPage, ClipboardHistorySource, ClipboardToolsSource, DateTimeSnippet,
+    InputText, KeyBindingsSource, ShowCandidates, ShowClipboardTools, SnippetsSource,
+)
+
+
+def indent_clipboard(text):
+    return ''.join('    ' + line if line.strip() else line
+                   for line in text.splitlines(keepends=True))
+
+
+def unindent_clipboard(text):
+    def unindent(line):
+        for _ in range(4):
+            if line.startswith('\t'):
+                return line[1:]
+            if not line.startswith(' '):
+                break
+            line = line[1:]
+        return line
+
+    return ''.join(unindent(line) for line in text.splitlines(keepends=True))
+
+
+def monitor_position(monitors, index, x, y):
+    """左端、上端の順に並べた移動先で、元の画面内の相対位置を保つ。"""
+    if not monitors:
+        return None
+    target = sorted(monitors)[index % len(monitors)]
+    for left, top, right, bottom in monitors:
+        if left <= x < right and top <= y < bottom:
+            if target == (left, top, right, bottom):
+                return None
+            tx, ty, tr, tb = target
+            return (tx + (x - left) * (tr - tx) // (right - left),
+                    ty + (y - top) * (tb - ty) // (bottom - top))
+    return None
+
+
+def move_to_monitor(index):
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    monitors = []
+
+    # 接続変更や配置変更を反映するため、操作ごとに画面全体の矩形を取得する。
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+                        ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    def collect(monitor, dc, rect, data):
+        r = rect.contents
+        monitors.append((r.left, r.top, r.right, r.bottom))
+        return True
+
+    point = wintypes.POINT()
+    if not user32.EnumDisplayMonitors(None, None, collect, 0):
+        return
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        return
+    position = monitor_position(monitors, index, point.x, point.y)
+    if position is not None:
+        user32.SetCursorPos(*position)
+
+
+def configure_candidates(keymap, keytable):
+    class Settings(CandidateSource):
+        name = 'Keyhac'
+
+        def candidates(self):
+            return [
+                Candidate(icon='✎', display='config.py を編集', payload=keymap.edit_config),
+                Candidate(icon='↻', display='設定を再読み込み', payload=keymap.reload_config),
+            ]
+
+        def on_chosen(self, candidate, modifier_flags):
+            candidate.payload()
+
+    class OpenWindows(CandidateSource):
+        name = 'Window'
+
+        def candidates(self):
+            return [
+                Candidate(icon='▣', display=f'{w.app_name} — {w.title}', payload=w)
+                for w in keymap.list_windows() if w.title
+            ]
+
+        def on_chosen(self, candidate, modifier_flags):
+            candidate.payload.activate()
+
+    settings = Settings()
+    clipboard = ClipboardHistorySource()
+    tools = ClipboardToolsSource([
+        ('>', '引用符を追加', ShowClipboardTools.quote),
+        ('→', 'インデントを追加', indent_clipboard),
+        ('←', 'インデントを解除', unindent_clipboard),
+        ('A', '半角に変換', ShowClipboardTools.to_half_width),
+        ('Ａ', '全角に変換', ShowClipboardTools.to_full_width),
+    ])
+    snippets = SnippetsSource([
+        ('日', '今日の日付 YYYY/MM/DD', DateTimeSnippet('%Y/%m/%d')),
+        ('時', '現在時刻 HH:MM:SS', DateTimeSnippet('%H:%M:%S')),
+        ('日', '日付 YYYYMMDD', DateTimeSnippet('%Y%m%d')),
+        ('時', '時刻 HHMMSS', DateTimeSnippet('%H%M%S')),
+    ])
+    keys = KeyBindingsSource()
+    apps = ApplicationsSource()
+    windows = OpenWindows()
+    tabs = BrowserTabsSource()
+
+    keytable['V'] = ShowCandidates(clipboard)
+    keytable['T'] = ShowCandidates(tools)
+    keytable['M'] = ShowCandidates(settings)
+
+    # 中央の Paste から開始し、左右キーで検索語を維持したまま切り替える。
+    keytable['P'] = ShowCandidates([
+        ChooserPage('Run', [settings, keys, apps]),
+        ChooserPage('Paste', [clipboard, snippets, tools]),
+        ChooserPage('Window', [windows, tabs]),
+    ])
 
 
 def configure(keymap):
-    # --------------------------------------------------------------------
-    # 定数の定義
-
     # 標準のモディファイアキーの組み合わせ
     MOD_KEYS = ['A-', 'C-', 'S-', 'W-']
     MOD_KEYS_COMBS = []
     for i in range(len(MOD_KEYS)+1):
         MOD_KEYS_COMBS += [''.join(x) for x in itertools.combinations(MOD_KEYS, i)]
-
-    # --------------------------------------------------------------------
-    # 汎用クラス
-
-    # キー入力のクラス
-    class Key():
-        def __init__(self, key):
-            #print(self, key)
-            self.key = key
-            self.last_time = time()
-
-        def inputCommand(self, count=1, interval=0):
-            def func():
-                #print(self, self.key, self.last_time)
-                if time() > self.last_time + interval:
-                    for i in range(count):
-                        keymap.InputKeyCommand(self.key)()
-                    self.last_time = time()
-                    #print(self, self.key, self.last_time, 'input')
-            return func
-
-    def is_active_exe(exe_name):
-        try:
-            return keymap.wnd.getProcessName().lower() == exe_name.lower()
-        except Exception:
-            return False
-
-    def create_hold_tap_handler(on_tap, on_hold_begin, on_hold_end, hold_delay_ms=350, is_active=lambda: True):
-        state = {
-            'pressed': False,
-            'holding': False,
-            'seq': 0,
-        }
-
-        def down():
-            if state['pressed']:
-                return
-
-            state['pressed'] = True
-            state['seq'] += 1
-            hold_seq = state['seq']
-
-            # キーリピートに依存せず長押しを判定する
-            def hold_timeout():
-                if (not is_active()) or (not state['pressed']) or state['holding'] or (state['seq'] != hold_seq):
-                    return
-                on_hold_begin()
-                state['holding'] = True
-
-            keymap.delayedCall(hold_timeout, hold_delay_ms)
-
-        def up():
-            if (not state['pressed']) and (not state['holding']):
-                return
-
-            is_tap = state['pressed'] and (not state['holding'])
-            if state['holding']:
-                on_hold_end()
-            if is_tap:
-                on_tap()
-
-            state['pressed'] = False
-            state['holding'] = False
-            state['seq'] += 1
-
-        return down, up
-
-    # --------------------------------------------------------------------
-    # 環境依存の特殊キーの定義
-
-    ## フットスイッチの仮想キーコード
-    VK_FOOT_LEFT   = 124
-    VK_FOOT_CENTER = 125
-    VK_FOOT_RIGHT  = 126
-
-    ## フットスイッチのキー記述
-    KEY_FOOT_LEFT   = f'({VK_FOOT_LEFT})'
-    KEY_FOOT_CENTER = f'({VK_FOOT_CENTER})'
-    KEY_FOOT_RIGHT  = f'({VK_FOOT_RIGHT})'
-
-    def bind_hold_key(window_keymap, trigger_key, hold_key):
-        window_keymap['O-' + trigger_key] = lambda: None # ワンショットモディファイアを無効化
-        window_keymap['D-' + trigger_key] = f'D-{hold_key}'
-        window_keymap['U-' + trigger_key] = f'U-{hold_key}'
-
-    # --------------------------------------------------------------------
-    # デフォルトのモディファイアキーと組み合わせて押すキー
-    # リストを作り最後にまとめてマッピングする
 
     keys = {
         'F1': [],
@@ -136,134 +162,17 @@ def configure(keymap):
         'PageDown': [],
     }
 
-    # --------------------------------------------------------------------
-    # Pop List
-
-    def command_KeyhacMenuList():
-        # If the list window is already opened, just close it
-        if keymap.isListWindowOpened():
-            keymap.cancelListWindow()
-            return
-
-        def popListWindow():
-            items = [
-                ("Edit config.py",   keymap.command_EditConfig),
-                ("Reload config.py", keymap.command_ReloadConfig),
-            ]
-
-            listers = [
-                ("Keyhac Menu", cblister_FixedPhrase(items)),
-            ]
-
-            item, mod = keymap.popListWindow(listers)
-
-            if item:
-                item[1]()
-
-        # Because the blocking procedure cannot be executed in the key-hook,
-        # delayed-execute the procedure by delayedCall().
-        keymap.delayedCall(popListWindow, 0)
-
-    # --------------------------------------------------------------------
-    # クリップボード
-
-    # Add quote mark to current clipboard contents
-    def quoteClipboardText():
-        s = getClipboardText()
-        lines = s.splitlines(True)
-        s = ""
-        for line in lines:
-            s += keymap.quote_mark + line
-        return s
-
-    # Indent current clipboard contents
-    def indentClipboardText():
-        s = getClipboardText()
-        lines = s.splitlines(True)
-        s = ""
-        for line in lines:
-            if line.lstrip():
-                line = " " * 4 + line
-            s += line
-        return s
-
-    # Unindent current clipboard contents
-    def unindentClipboardText():
-        s = getClipboardText()
-        lines = s.splitlines(True)
-        s = ""
-        for line in lines:
-            for i in range(4+1):
-                if i>=len(line) : break
-                if line[i]=='\t':
-                    i+=1
-                    break
-                if line[i]!=' ':
-                    break
-            s += line[i:]
-        return s
-
-    full_width_chars = "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ！”＃＄％＆’（）＊＋，−．／：；＜＝＞？＠［￥］＾＿‘｛｜｝～０１２３４５６７８９　"
-    half_width_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}～0123456789 "
-
-    # Convert to half-width characters
-    def toHalfWidthClipboardText():
-        s = getClipboardText()
-        s = s.translate(str.maketrans(full_width_chars,half_width_chars))
-        return s
-
-    # Convert to full-width characters
-    def toFullWidthClipboardText():
-        s = getClipboardText()
-        s = s.translate(str.maketrans(half_width_chars,full_width_chars))
-        return s
-
-    def command_CustomizedClipboardList():
-        # If the list window is already opened, just close it
-        if keymap.isListWindowOpened():
-            keymap.cancelListWindow()
-            return
-
-        def popListWindow():
-            items = [
-                ("Quote clipboard",    quoteClipboardText),
-                ("Indent clipboard",   indentClipboardText),
-                ("Unindent clipboard", unindentClipboardText),
-                ("To Half-Width",      toHalfWidthClipboardText),
-                ("To Full-Width",      toFullWidthClipboardText),
-            ]
-
-            listers = [
-                ("Customized Clipboard", cblister_FixedPhrase(items)),
-            ]
-
-            item, mod = keymap.popListWindow(listers)
-
-            if item:
-                item[1]()
-
-        # Because the blocking procedure cannot be executed in the key-hook,
-        # delayed-execute the procedure by delayedCall().
-        keymap.delayedCall(popListWindow, 0)
-
-    # --------------------------------------------------------------------
-    # キーマップ
-
-    keymap_global = keymap.defineWindowKeymap()
+    keytable_global = keymap.define_keytable(focus_path_pattern='*')
 
     # --------------------------------------------------------------------
     # ユーザモディファイアキーの定義
 
     ## スペース
-    keymap.defineModifier('Space', 'User0')
+    keymap.define_modifier('Space', 'User0')
     ## 無変換/変換
-    keymap.defineModifier(29, 'LUser1') # 無変換
-    keymap.defineModifier(28, 'RUser1') # 変換
-    ## フットスイッチ
-    keymap.defineModifier(VK_FOOT_LEFT,  'LUser2') # 左
-    keymap.defineModifier(VK_FOOT_RIGHT, 'RUser2') # 右
-    ## コロン
-    keymap.defineModifier('Colon', 'RUser3')
+    keymap.define_modifier(29, 'LUser1') # 無変換
+    keymap.define_modifier(28, 'RUser1') # 変換
+    keymap.define_modifier('Colon', 'RUser3')
 
     # --------------------------------------------------------------------
     # スペース
@@ -313,40 +222,45 @@ def configure(keymap):
 
 
     # ランチャー(PowerToys Run)
-    keymap_global['O-U0-LCtrl'] = 'A-Space'
+    keytable_global['O-U0-LCtrl'] = 'A-Space'
 
     # Espanso
-    keymap_global['U0-Colon'] = 'A-S-Space'
+    keytable_global['U0-Colon'] = 'A-S-Space'
 
     # 入力補助
-    keymap_global['U0-Semicolon'] = keymap.defineMultiStrokeKeymap(";=%Y/%m/%d :=%H:%M:%S j=%Y%m%d k=%H%M%S v=Clipboard m=KeyhacMenu 2=\"\" 7='' @=`` 8=() 9=() [=[] ]=[] {={} }={} ,=<> .=<>")
-    ## 日時入力
-    keymap_global['U0-Semicolon']['Semicolon'] = lambda: keymap.InputTextCommand(datetime.datetime.now().strftime('%Y/%m/%d'))()
-    keymap_global['U0-Semicolon']['Colon'] = lambda: keymap.InputTextCommand(datetime.datetime.now().strftime('%H:%M:%S'))()
-    keymap_global['U0-Semicolon']['J'] = lambda: keymap.InputTextCommand(datetime.datetime.now().strftime('%Y%m%d'))()
-    keymap_global['U0-Semicolon']['K'] = lambda: keymap.InputTextCommand(datetime.datetime.now().strftime('%H%M%S'))()
-    ## リストウィンドウ
-    keymap_global['U0-Semicolon']['V'] = keymap.command_ClipboardList
-    keymap_global['U0-Semicolon']['M'] = command_KeyhacMenuList
+    def timestamp(fmt):
+        def send():
+            with keymap.get_input_context() as ctx:
+                ctx.send_text(datetime.datetime.now().strftime(fmt))
+        return send
+
+    keytable_semicolon = keymap.define_keytable(name="日時・括弧 / V 履歴 / T 変換 / M 設定 / P パレット")
+    keytable_global['U0-Semicolon'] = keytable_semicolon
+    keytable_semicolon['Semicolon'] = timestamp('%Y/%m/%d')
+    keytable_semicolon['Colon'] = timestamp('%H:%M:%S')
+    keytable_semicolon['J'] = timestamp('%Y%m%d')
+    keytable_semicolon['K'] = timestamp('%H%M%S')
+    configure_candidates(keymap, keytable_semicolon)
+
     ## 括弧の入力
-    keymap_global['U0-Semicolon']['2'] = 'S-2', 'S-2', 'Left'
-    keymap_global['U0-Semicolon']['7'] = 'S-7', 'S-7', 'Left'
-    keymap_global['U0-Semicolon']['Atmark'] = 'S-Atmark', 'S-Atmark', 'Left'
-    keymap_global['U0-Semicolon']['8'] = 'S-8', 'S-9', 'Left'
-    keymap_global['U0-Semicolon']['9'] = 'S-8', 'S-9', 'Left'
-    keymap_global['U0-Semicolon']['OpenBracket']  = 'OpenBracket', 'CloseBracket', 'Left'
-    keymap_global['U0-Semicolon']['CloseBracket'] = 'OpenBracket', 'CloseBracket', 'Left'
-    keymap_global['U0-Semicolon']['S-OpenBracket']  = 'S-OpenBracket', 'S-CloseBracket', 'Left'
-    keymap_global['U0-Semicolon']['S-CloseBracket'] = 'S-OpenBracket', 'S-CloseBracket', 'Left'
-    keymap_global['U0-Semicolon']['Comma']  = 'S-Comma', 'S-Period', 'Left'
-    keymap_global['U0-Semicolon']['Period'] = 'S-Comma', 'S-Period', 'Left'
+    keytable_semicolon['2'] = 'S-2', 'S-2', 'Left'
+    keytable_semicolon['7'] = 'S-7', 'S-7', 'Left'
+    keytable_semicolon['Atmark'] = 'S-Atmark', 'S-Atmark', 'Left'
+    keytable_semicolon['8'] = 'S-8', 'S-9', 'Left'
+    keytable_semicolon['9'] = 'S-8', 'S-9', 'Left'
+    keytable_semicolon['OpenBracket']  = 'OpenBracket', 'CloseBracket', 'Left'
+    keytable_semicolon['CloseBracket'] = 'OpenBracket', 'CloseBracket', 'Left'
+    keytable_semicolon['S-OpenBracket']  = 'S-OpenBracket', 'S-CloseBracket', 'Left'
+    keytable_semicolon['S-CloseBracket'] = 'S-OpenBracket', 'S-CloseBracket', 'Left'
+    keytable_semicolon['Comma']  = 'S-Comma', 'S-Period', 'Left'
+    keytable_semicolon['Period'] = 'S-Comma', 'S-Period', 'Left'
 
 
     # アプリケーションで上書きされることもあるキー
-    keymap_global['U0-Z'] = 'C-Z' # 戻る
-    keymap_global['U0-X'] = 'C-W' # 閉じる
-    keymap_global['U0-C'] = 'Up', 'End', 'S-Home' # 上の行を選択
-    keymap_global['U0-V'] = 'Home', 'S-End', 'S-Right' # 現在の行を選択
+    keytable_global['U0-Z'] = 'C-Z' # 戻る
+    keytable_global['U0-X'] = 'C-W' # 閉じる
+    keytable_global['U0-C'] = 'Up', 'End', 'S-Home' # 上の行を選択
+    keytable_global['U0-V'] = 'Home', 'S-End', 'S-Right' # 現在の行を選択
 
 
     # --------------------------------------------------------------------
@@ -354,20 +268,21 @@ def configure(keymap):
 
     for mod_key in MOD_KEYS_COMBS:
         # ワンショット
-        keymap_global['O-' + mod_key + '(29)'] = mod_key + '(29)'
-        keymap_global['O-' + mod_key + '(28)'] = mod_key + '(28)'
-        keymap_global['O-' + mod_key + 'U0-(29)'] = mod_key + '(29)'
-        keymap_global['O-' + mod_key + 'U0-(28)'] = mod_key + '(28)'
+        keytable_global['O-' + mod_key + '(29)'] = mod_key + '(29)'
+        keytable_global['O-' + mod_key + '(28)'] = mod_key + '(28)'
+        keytable_global['O-' + mod_key + 'U0-(29)'] = mod_key + '(29)'
+        keytable_global['O-' + mod_key + 'U0-(28)'] = mod_key + '(28)'
 
         # 左右逆のモディファイアキーを押していたらShiftにする
+        shifted = mod_key if 'S-' in mod_key else mod_key + 'S-'
         ## 左手
         for key in '12345QWERTASDFGZXCVB':
-            keymap_global[mod_key + 'RU1-' + key] = mod_key + 'S-' + key
+            keytable_global[mod_key + 'RU1-' + key] = shifted + key
         ## 右手
         for key in '67890YUIOPHJKLNM':
-            keymap_global[mod_key + 'LU1-' + key] = mod_key + 'S-' + key
-        for key in ('Minus', 'Caret', 'Yen', 'Atmark', 'OpenBracket', 'Plus', 'Colon', 'CloseBracket', 'Comma', 'Period', 'Slash', 'Underscore'):
-            keymap_global[mod_key + 'LU1-' + key] = mod_key + 'S-' + key
+            keytable_global[mod_key + 'LU1-' + key] = shifted + key
+        for key in ('Minus', 'Caret', 'Yen', 'Atmark', 'OpenBracket', 'Semicolon', 'Colon', 'CloseBracket', 'Comma', 'Period', 'Slash', 'Underscore'):
+            keytable_global[mod_key + 'LU1-' + key] = shifted + key
 
     # 無変換/変換を押していれば削除
     keys['Back'  ].append('RU1-H')
@@ -378,133 +293,125 @@ def configure(keymap):
     keys['PageUp'  ].append('RU1-K')
 
     # 無変換/変換でIMEを切替
-    keymap_global['O-(29)'] = lambda: keymap.wnd.setImeStatus(0)
-    keymap_global['O-(28)'] = lambda: keymap.wnd.setImeStatus(1)
+    keytable_global['O-(29)'] = lambda: keymap.set_ime_status(False)
+    keytable_global['O-(28)'] = lambda: keymap.set_ime_status(True)
 
     # ターミナルではCtrlの機能が変わるため無変換でショートカットを入力できるようにする アプリケーションによっては上書きする
-    keymap_global['LU1-Z'] = 'C-Z'
-    keymap_global['LU1-X'] = 'C-X'
-    keymap_global['LU1-C'] = 'C-C'
-    keymap_global['LU1-V'] = 'C-V'
+    keytable_global['LU1-Z'] = 'C-Z'
+    keytable_global['LU1-X'] = 'C-X'
+    keytable_global['LU1-C'] = 'C-C'
+    keytable_global['LU1-V'] = 'C-V'
 
     # ウィンドウの移動
-    keymap_global['LU1-E'] = 'W-Up'
-    keymap_global['LU1-S'] = 'W-Left'
-    keymap_global['LU1-D'] = 'W-Down'
-    keymap_global['LU1-F'] = 'W-Right'
-    keymap_global['LU1-C-E'] = 'W-C-A-Up'
-    keymap_global['LU1-C-S'] = 'W-C-A-Left'
-    keymap_global['LU1-C-D'] = 'W-C-A-Down'
-    keymap_global['LU1-C-F'] = 'W-C-A-Right'
-    keymap_global['LU1-W'] = 'W-S-Left'
-    keymap_global['LU1-R'] = 'W-S-Right'
+    keytable_global['LU1-E'] = 'W-Up'
+    keytable_global['LU1-S'] = 'W-Left'
+    keytable_global['LU1-D'] = 'W-Down'
+    keytable_global['LU1-F'] = 'W-Right'
+    keytable_global['LU1-C-E'] = 'W-C-A-Up'
+    keytable_global['LU1-C-S'] = 'W-C-A-Left'
+    keytable_global['LU1-C-D'] = 'W-C-A-Down'
+    keytable_global['LU1-C-F'] = 'W-C-A-Right'
+    keytable_global['LU1-W'] = 'W-S-Left'
+    keytable_global['LU1-R'] = 'W-S-Right'
 
-    # モニター番号を指定して移動
-    def mouse_move_between_monitor_command(monitor):
-        def run():
-            mouse_x, mouse_y = pyauto.Input.getCursorPos()
-            monitor_info = sorted(pyauto.Window.getMonitorInfo())
-            next_monitor = monitor % len(monitor_info)
+    # 無変換 + 1〜4 でマウスポインターを移動
+    def jump_to_monitor(index):
+        move_to_monitor(index)
+        # Windows の「Ctrl キーを押すとポインターの位置を表示する」用
+        with keymap.get_input_context() as ctx:
+            ctx.send_key('Ctrl')
 
-            for i, v in enumerate(monitor_info):
-                if v[0][0] <= mouse_x < v[0][2]:
-                    current_monitor = i
-                    break
-
-            if next_monitor != current_monitor:
-                monitor_width = monitor_info[next_monitor][0][2] - monitor_info[next_monitor][0][0]
-                monitor_height = monitor_info[next_monitor][0][3] - monitor_info[next_monitor][0][1]
-                current_monitor_width = monitor_info[current_monitor][0][2] - monitor_info[current_monitor][0][0]
-                current_monitor_height = monitor_info[current_monitor][0][3] - monitor_info[current_monitor][0][1]
-                mouse_x = int(monitor_info[next_monitor][0][0] + (mouse_x - monitor_info[current_monitor][0][0]) * monitor_width / current_monitor_width)
-                mouse_y = int(monitor_info[next_monitor][0][1] + (mouse_y - monitor_info[current_monitor][0][1]) * monitor_height / current_monitor_height)
-                Input.send([pyauto.MouseMove(mouse_x, 0), pyauto.MouseMove(mouse_x, mouse_y)]) # yが現在の画面の高さ以上の座標に移動するとxがおかしくなるので2段階に分けて移動する
-
-            keymap.InputKeyCommand('Ctrl')() # Ctrlキーを押すとポインターの位置を表示する
-
-        return run
-
-    for i in range(4):
-        keymap_global[f'LU1-{i+1}'] = mouse_move_between_monitor_command(i)
-
-    # FancyZonesのレイアウト変更
-    global fancy_zone_layout
-    fancy_zone_layout = 1
-    def fancy_zone_layout_change_command(step):
-        def run():
-            global fancy_zone_layout
-            fancy_zone_layout = (fancy_zone_layout + step - 1) % 9 + 1
-            keymap.InputKeyCommand('W-C-A-' + str(fancy_zone_layout))()
-        return run
-
-    keymap_global[f'LU1-Q'] = fancy_zone_layout_change_command(-1)  # なぜかQを押すとモディファイアキーがキャンセルされる
-    keymap_global[f'LU1-T'] = fancy_zone_layout_change_command(+1)
-
+    for index in range(4):
+        keytable_global[f'LU1-{index + 1}'] = lambda i=index: jump_to_monitor(i)
 
     # --------------------------------------------------------------------
     # コロン
 
     ## ワンショット
     for mod_key in MOD_KEYS_COMBS:
-        keymap_global['O-' + mod_key + 'Colon'] = mod_key + 'Colon'
+        keytable_global['O-' + mod_key + 'Colon'] = mod_key + 'Colon'
 
     ## 1段目 USキーボードの配列
-    keymap_global['U3-Esc'] = keymap.InputTextCommand('~')
+    keytable_global['U3-Escape'] = InputText('~')
     for i, text in enumerate('!@#$%^&*(', start=1):
-        keymap_global[f'U3-{i}'] = keymap.InputTextCommand(text)
-    keymap_global['U3-0'] = keymap.InputTextCommand(')')
+        keytable_global[f'U3-{i}'] = InputText(text)
+    keytable_global['U3-0'] = InputText(')')
 
     ## 2段目
     ### JISキーボードの1段目の記号 Pに割当てはなし
     for i, key in enumerate('QWERTYUIO', start=1):
-        keymap_global['U3-' + key] = f'S-{i}'
+        keytable_global['U3-' + key] = f'S-{i}'
     ### Tabは独自割当て
-    keymap_global['U3-Tab'] = 'Minus'
+    keytable_global['U3-Tab'] = 'Minus'
 
     ## 3段目 数字
     ### 左Ctrlは0
-    keymap_global['D-U3-LCtrl']   = keymap.InputTextCommand('0') # 押されている間入力する
-    keymap_global['D-C-U3-LCtrl'] = keymap.InputTextCommand('0') # 押されている間入力する
+    keytable_global['D-U3-LCtrl']   = InputText('0') # 押されている間入力する
+    keytable_global['D-C-U3-LCtrl'] = InputText('0') # 押されている間入力する
     ### 1-9
     for i, key in enumerate('ASDFGHJKL', start=1):
-        keymap_global['U3-' + key] = str(i)
+        keytable_global['U3-' + key] = str(i)
     ### 0
-    keymap_global['U3-' + 'Semicolon'] = '0'
+    keytable_global['U3-' + 'Semicolon'] = '0'
 
     ## 4段目 押しにくい記号
-    keymap_global['D-U3-LShift']   = keymap.InputTextCommand('=') # 押されている間入力する
-    keymap_global['D-S-U3-LShift'] = keymap.InputTextCommand('=') # 押されている間入力する
-    keymap_global['U3-Z']          = 'Minus' # IMEオンの時にーを入力できるようにInputTextCommandは使わない
-    keymap_global['U3-X']          = keymap.InputTextCommand('+')
-    keymap_global['U3-C']          = keymap.InputTextCommand('*')
-    keymap_global['U3-V']          = 'S-Caret' # IMEオンの時に～を入力できるようにInputTextCommandは使わない
-    keymap_global['U3-B']          = keymap.InputTextCommand('|')
-    keymap_global['U3-N']          = keymap.InputTextCommand('^') # USキーボードの位置から
-    keymap_global['U3-M']          = keymap.InputTextCommand('$') # Vimのことを考えると^の右に$が欲しい
-    keymap_global['U3-Comma']      = keymap.InputTextCommand('{')
-    keymap_global['U3-Period']     = keymap.InputTextCommand('}')
+    keytable_global['D-U3-LShift']   = InputText('=') # 押されている間入力する
+    keytable_global['D-S-U3-LShift'] = InputText('=') # 押されている間入力する
+    keytable_global['U3-Z']          = 'Minus' # IMEオンの時にーを入力できるようにInputTextCommandは使わない
+    keytable_global['U3-X']          = InputText('+')
+    keytable_global['U3-C']          = InputText('*')
+    keytable_global['U3-V']          = 'S-Caret' # IMEオンの時に～を入力できるようにInputTextCommandは使わない
+    keytable_global['U3-B']          = InputText('|')
+    keytable_global['U3-N']          = InputText('^') # USキーボードの位置から
+    keytable_global['U3-M']          = InputText('$') # Vimのことを考えると^の右に$が欲しい
+    keytable_global['U3-Comma']      = InputText('{')
+    keytable_global['U3-Period']     = InputText('}')
 
     ## 5段目 押しにくい記号
-    keymap_global['O-U3-(29)']  = keymap.InputTextCommand('`')
-    keymap_global['O-U3-Space'] = keymap.InputTextCommand('_')
-    keymap_global['O-U3-(28)']  = keymap.InputTextCommand('\\')
+    keytable_global['O-U3-(29)']  = InputText('`')
+    keytable_global['O-U3-Space'] = InputText('_')
+    keytable_global['O-U3-(28)']  = InputText('\\')
+
+    # 機能観点
+
+    # テキスト編集
+    ## 単語削除
+    keytable_global['U0-U1-H'] = 'C-Back'
+    keytable_global['U0-U1-L'] = 'C-Delete'
+    ## 行頭、行末まで削除
+    keytable_global['RU1-U'] = 'S-Home', 'Back'
+    keytable_global['RU1-O'] = 'S-End', 'Delete'
+    keytable_global['LU1-A'] = 'S-Home', 'Back'
+    keytable_global['LU1-G'] = 'S-End', 'Delete'
+    ## 行削除
+    keytable_global['U1-Tab']    = 'Left', 'Home', 'S-End', 'Delete', 'Delete' # 上の行を削除
+    keytable_global['LU1-Atmark'] = 'Home', 'S-End', 'Delete', 'Delete' # 現在の行を削除 左右別に定義必要だった
+    keytable_global['RU1-Atmark'] = 'Home', 'S-End', 'Delete', 'Delete' # 現在の行を削除 左右別に定義必要だった
+    ## 行連結
+    keytable_global['U0-U1-Tab']    = 'Home', 'Back', 'Home'
+    keytable_global['U0-U1-Atmark'] = 'End', 'Delete', 'End'
 
     # --------------------------------------------------------------------
+    # F13 / F14 / F15
+    KEY_FOOT_LEFT, KEY_FOOT_CENTER, KEY_FOOT_RIGHT = '(124)', '(125)', '(126)'
+    keymap.define_modifier(124, 'LUser2')
+    keymap.define_modifier(126, 'RUser2')
+
     # フットスイッチ
 
     # フットスイッチ内
-    keymap_global['O-' + KEY_FOOT_LEFT] = 'Esc'
-    keymap_global[KEY_FOOT_CENTER] = 'Space'
-    keymap_global['O-' + KEY_FOOT_RIGHT] = 'Enter'
-    keymap_global['LU2-' + KEY_FOOT_CENTER] = 'Right'
-    keymap_global['RU2-' + KEY_FOOT_CENTER] = 'Left'
+    keytable_global['O-' + KEY_FOOT_LEFT] = 'Escape'
+    keytable_global[KEY_FOOT_CENTER] = 'Space'
+    keytable_global['O-' + KEY_FOOT_RIGHT] = 'Enter'
+    keytable_global['LU2-' + KEY_FOOT_CENTER] = 'Right'
+    keytable_global['RU2-' + KEY_FOOT_CENTER] = 'Left'
 
     # フットスイッチとキーボード
     # フットスイッチをShiftにする
     for x in string.ascii_uppercase + string.digits:
-        keymap_global['U2-' + x] = 'S-' + x
+        keytable_global['U2-' + x] = 'S-' + x
     for x in ('Minus', 'Caret', 'Yen', 'Atmark', 'OpenBracket', 'Plus', 'Colon', 'CloseBracket', 'Comma', 'Period', 'Slash', 'Underscore'):
-        keymap_global['U2-' + x] = 'S-' + x
+        keytable_global['U2-' + x] = 'S-' + x
 
     # フットスイッチとテンキー
     keys['Insert'  ].append('U2-Num0')
@@ -518,49 +425,10 @@ def configure(keymap):
     keys['PageUp'  ].append('U2-Subtract')
     keys['PageDown'].append('U2-Add')
     keys['End'     ].append('U2-Multiply')
-    keymap_global['U2-Num1'] = 'Left', 'Down'
-    keymap_global['U2-Num3'] = 'Right', 'Down'
-    keymap_global['U2-Num7'] = 'Left', 'Up'
-    keymap_global['U2-Num9'] = 'Right', 'Up'
-
-    # --------------------------------------------------------------------
-    # 機能観点
-
-    # テキスト編集
-    ## 単語削除
-    keymap_global['U0-U1-H'] = 'C-Back'
-    keymap_global['U0-U1-L'] = 'C-Delete'
-    ## 行頭、行末まで削除
-    keymap_global['RU1-U'] = 'S-Home', 'Back'
-    keymap_global['RU1-O'] = 'S-End', 'Delete'
-    keymap_global['LU1-A'] = 'S-Home', 'Back'
-    keymap_global['LU1-G'] = 'S-End', 'Delete'
-    ## 行削除
-    keymap_global['U1-Tab']    = 'Left', 'Home', 'S-End', 'Delete', 'Delete' # 上の行を削除
-    keymap_global['LU1-Atmark'] = 'Home', 'S-End', 'Delete', 'Delete' # 現在の行を削除 左右別に定義必要だった
-    keymap_global['RU1-Atmark'] = 'Home', 'S-End', 'Delete', 'Delete' # 現在の行を削除 左右別に定義必要だった
-    ## 行連結
-    keymap_global['U0-U1-Tab']    = 'Home', 'Back', 'Home'
-    keymap_global['U0-U1-Atmark'] = 'End', 'Delete', 'End'
-
-    # ウィンドウ切替
-    ## 左
-    keymap_global['O-U0-LShift']  = 'D-Alt', 'S-Tab' # Alt+Shiftが実行されないようにしたいがやり方がわからない
-    ## 右
-    keymap_global['O-U0-RShift']  = 'D-Alt', 'Tab'   # Alt+Shiftが実行されないようにしたいがやり方がわからない
-    keymap_global['U0-BackSlash'] = 'D-Alt', 'Tab'
-    ## 確定時にAltのKeyUpを発生させる
-    keymap_mvf = keymap.defineWindowKeymap(exe_name='explorer.exe', class_name='MultitaskingViewFrame')
-    for key in ['U-Space'] + keys['Enter'] + keys['Escape']:
-        keymap_mvf[key] = 'U-Alt'
-
-    # 仮想デスクトップ
-    keymap_global['U0-U1-BackSlash'] = 'W-C-D'
-    keymap_global['U0-U1-S-BackSlash'] = 'W-C-F4'
-    keymap_global['O-U1-LShift'] = 'W-C-Left'
-    keymap_global['O-U1-RShift'] = 'W-C-Right'
-    keymap_global['LU1-BackSlash'] = 'W-C-Right'
-    keymap_global['RU1-BackSlash'] = 'W-C-Right'
+    keytable_global['U2-Num1'] = 'Left', 'Down'
+    keytable_global['U2-Num3'] = 'Right', 'Down'
+    keytable_global['U2-Num7'] = 'Left', 'Up'
+    keytable_global['U2-Num9'] = 'Right', 'Up'
 
     # --------------------------------------------------------------------
     # デフォルトのモディファイアキーと組み合わせて押すキーのマッピング
@@ -574,188 +442,212 @@ def configure(keymap):
                 else:
                     condition = ''
                     input_key = '-'.join(tokens)
-                keymap_global[condition + mod_key + input_key] = mod_key + output_key
+                keytable_global[condition + mod_key + input_key] = mod_key + output_key
 
-    # --------------------------------------------------------------------
-    # アプリケーション別の設定
+    # アプリケーション別の設定（共通設定より後に定義して上書きする）
+    keytable_explorer = keymap.define_keytable(app='explorer')
+    keytable_explorer['U0-Z'] = 'A-Up'
+    keytable_explorer['U0-X'] = 'C-W'
+    keytable_explorer['U0-M'] = 'A-Left'
+    keytable_explorer['U0-Comma'] = 'A-Right'
+    keytable_explorer['U0-Period'] = 'C-R'
+    keytable_explorer['U0-I'] = 'F2'
 
-    # フットスイッチを矢印キーにするアプリケーション
-    keymap_foot_arrow = keymap.defineWindowKeymap(check_func=lambda window: window.getProcessName() in ('mpc-be64.exe', 'Whirligig.exe'))
-    keymap_foot_arrow['O-'     + KEY_FOOT_LEFT]  = lambda: None # ワンショットモディファイアを無効化
-    keymap_foot_arrow['D-'     + KEY_FOOT_LEFT]  = 'D-Left'     # 押された瞬間にKeyDown
-    keymap_foot_arrow['D-LU2-' + KEY_FOOT_LEFT]  = 'D-Left'     # 押されている間KeyDown
-    keymap_foot_arrow['U-'     + KEY_FOOT_LEFT]  = 'U-Left'     # 離したときKeyUp
-    keymap_foot_arrow['O-'     + KEY_FOOT_RIGHT] = lambda: None # ワンショットモディファイアを無効化
-    keymap_foot_arrow['D-'     + KEY_FOOT_RIGHT] = 'D-Right'    # 押された瞬間にKeyDown
-    keymap_foot_arrow['D-RU2-' + KEY_FOOT_RIGHT] = 'D-Right'    # 押されている間KeyDown
-    keymap_foot_arrow['U-'     + KEY_FOOT_RIGHT] = 'U-Right'    # 離したときKeyUp
+    keytable_browser = keymap.define_keytable(app='firefox|chrome|msedge')
+    keytable_browser['U0-Z'] = 'C-S-T'
+    keytable_browser['U0-X'] = 'C-W'
+    keytable_browser['U0-C'] = 'C-PageUp'
+    keytable_browser['U0-V'] = 'C-PageDown'
+    keytable_browser['U0-N'] = 'C-T'
+    keytable_browser['U0-M'] = 'A-Left'
+    keytable_browser['U0-Comma'] = 'A-Right'
+    keytable_browser['U0-Period'] = 'C-R'
+    keytable_browser['U0-Slash'] = 'C-L'
+    keytable_browser['U0-I'] = 'C-L'
 
-    # Explorer
-    keymap_explorer = keymap.defineWindowKeymap(exe_name='explorer.exe')
-    keymap_explorer['U0-Z'] = 'A-Up'
-    keymap_explorer['U0-X'] = 'C-W'
-    keymap_explorer['U0-M'] = 'A-Left'
-    keymap_explorer['U0-Comma'] = 'A-Right'
-    keymap_explorer['U0-Period'] = 'C-R'
-    keymap_explorer['U0-I'] = 'F2'
+    # mintty と Windows Terminal 共通
+    keytable_terminal = keymap.define_keytable(app='mintty|WindowsTerminal')
+    keytable_terminal['LU1-C'] = 'C-Insert' # コピー
+    keytable_terminal['LU1-V'] = 'S-Insert' # 貼り付け
+    keytable_terminal['LU1-A'] = 'C-U'
+    keytable_terminal['LU1-G'] = 'C-O'
+    keytable_terminal['RU1-U'] = 'C-U'
+    keytable_terminal['RU1-O'] = 'C-O'
 
-    # ブラウザ
-    keymap_browser = keymap.defineWindowKeymap(check_func=lambda window: window.getProcessName() in ('firefox.exe', 'chrome.exe', 'msedge.exe'))
-    keymap_browser['U0-Z'] = 'C-S-T'
-    keymap_browser['U0-X'] = 'C-W'
-    keymap_browser['U0-C'] = 'C-PageUp'
-    keymap_browser['U0-V'] = 'C-PageDown'
-    keymap_browser['U0-N'] = 'C-T'
-    keymap_browser['U0-M'] = 'A-Left'
-    keymap_browser['U0-Comma'] = 'A-Right'
-    keymap_browser['U0-Period'] = 'C-R'
-    keymap_browser['U0-Slash'] = 'C-L'
-    keymap_browser['U0-I'] = 'C-L'
-
-    # mintty
-    keymap_mintty = keymap.defineWindowKeymap(exe_name='mintty.exe')
-    keymap_mintty['LU1-C'] = 'C-Insert' # コピー
-    keymap_mintty['LU1-V'] = 'S-Insert' # 貼り付け
-    keymap_mintty['LU1-A'] = 'C-U'
-    keymap_mintty['LU1-G'] = 'C-O'
-    keymap_mintty['RU1-U'] = 'C-U'
-    keymap_mintty['RU1-O'] = 'C-O'
-
-    # Windows Terminal
-    keymap_windows_terminal = keymap.defineWindowKeymap(exe_name='WindowsTerminal.exe')
-    keymap_windows_terminal['U0-Z'] = lambda: None
-    keymap_windows_terminal['U0-X'] = 'C-S-W'
-    keymap_windows_terminal['U0-C'] = 'C-S-Tab'
-    keymap_windows_terminal['U0-V'] = 'C-Tab'
-    keymap_windows_terminal['U0-N'] = 'C-S-T' # 新しいタブ
-    keymap_windows_terminal['U0-Slash'] = 'C-S-P' # コマンドパレット
-    keymap_windows_terminal['LU1-C'] = 'C-Insert' # コピー
-    keymap_windows_terminal['LU1-V'] = 'S-Insert' # 貼り付け
-    keymap_windows_terminal['LU1-A'] = 'C-U'
-    keymap_windows_terminal['LU1-G'] = 'C-O'
-    keymap_windows_terminal['RU1-U'] = 'C-U'
-    keymap_windows_terminal['RU1-O'] = 'C-O'
+    keytable_windows_terminal = keymap.define_keytable(app='WindowsTerminal')
+    keytable_windows_terminal['U0-Z'] = lambda: None
+    keytable_windows_terminal['U0-X'] = 'C-S-W'
+    keytable_windows_terminal['U0-C'] = 'C-S-Tab'
+    keytable_windows_terminal['U0-V'] = 'C-Tab'
+    keytable_windows_terminal['U0-N'] = 'C-S-T' # 新しいタブ
+    keytable_windows_terminal['U0-Slash'] = 'C-S-P' # コマンドパレット
     ## 単語削除 C-BackがC-Hになってしまい.inputrcで別々に変更できないため、keyhacで変更する
     for key in ['Back'] + keys['Back']:
-        keymap_windows_terminal['C-' + key] = 'C-W'
-    keymap_windows_terminal['U0-U1-H'] = 'C-W'
+        keytable_windows_terminal['C-' + key] = 'C-W'
+    keytable_windows_terminal['U0-U1-H'] = 'C-W'
 
-    # VLC
-    keymap_vlc = keymap.defineWindowKeymap(exe_name='vlc.exe')
-    keymap_vlc['U0-Z'] = 'C-J'
-    keymap_vlc['U0-C'] = 'C-Left'
-    keymap_vlc['U0-V'] = 'C-Right'
-    keymap_vlc['U0-M'] = 'OpenBracket'
-    keymap_vlc['U0-Comma'] = 'CloseBracket'
-    keymap_vlc['U0-Period'] = 'A-C-Left'
-    keymap_vlc['U0-Slash'] = 'A-C-Right'
+    keytable_vlc = keymap.define_keytable(app='vlc')
+    keytable_vlc['U0-Z'] = 'C-J'
+    keytable_vlc['U0-C'] = 'C-Left'
+    keytable_vlc['U0-V'] = 'C-Right'
+    keytable_vlc['U0-M'] = 'OpenBracket'
+    keytable_vlc['U0-Comma'] = 'CloseBracket'
+    keytable_vlc['U0-Period'] = 'A-C-Left'
+    keytable_vlc['U0-Slash'] = 'A-C-Right'
 
-    vlc_boost_holding_count = 0
-    vlc_is_active = lambda: is_active_exe('vlc.exe')
+    # VLC：左右ペダルは最初の押下と、その後 0.5 秒ごとのリピートでシーク。
+    def bind_seek(pedal, side, arrow):
+        last_seek = 0
 
-    def vlc_boost_begin():
-        nonlocal vlc_boost_holding_count
-        if vlc_boost_holding_count == 0:
-            for _ in range(10):
-                keymap.InputKeyCommand('CloseBracket')()
-        vlc_boost_holding_count += 1
+        def seek():
+            nonlocal last_seek
+            last_seek = time.monotonic()
+            with keymap.get_input_context() as ctx:
+                for _ in range(3):
+                    ctx.send_key(arrow)
 
-    def vlc_boost_end():
-        nonlocal vlc_boost_holding_count
-        if vlc_boost_holding_count <= 0:
-            return
-        vlc_boost_holding_count -= 1
-        if vlc_boost_holding_count == 0:
-            keymap.InputTextCommand('=')() # 再生速度を標準に戻す
+        def repeat():
+            if time.monotonic() - last_seek >= 0.5:
+                seek()
 
-    ## フットスイッチ
-    ### 左右のスイッチを長押ししていたら0.5秒あたり30秒移動
-    key_left = Key('Left')
-    key_right = Key('Right')
-    keymap_vlc['O-'     + KEY_FOOT_LEFT]  = lambda: None                                  # ワンショットモディファイアを無効化
-    keymap_vlc['D-'     + KEY_FOOT_LEFT]  = key_left.inputCommand(count=3)                # 押された瞬間に入力
-    keymap_vlc['D-LU2-' + KEY_FOOT_LEFT]  = key_left.inputCommand(count=3, interval=0.5)  # 押されている間入力
-    keymap_vlc['O-'     + KEY_FOOT_RIGHT] = lambda: None                                  # ワンショットモディファイアを無効化
-    keymap_vlc['D-'     + KEY_FOOT_RIGHT] = key_right.inputCommand(count=3)               # 押された瞬間に入力
-    keymap_vlc['D-RU2-' + KEY_FOOT_RIGHT] = key_right.inputCommand(count=3, interval=0.5) # 押されている間入力
+        keytable_vlc['O-' + pedal] = lambda: None
+        keytable_vlc['D-' + pedal] = seek
+        keytable_vlc['D-' + side + pedal] = repeat
 
-    ### 中央のスイッチは短押しで再生・一時停止、長押し中は2倍速
-    vlc_playback_pedal_down, vlc_playback_pedal_up = create_hold_tap_handler(
-        on_tap=keymap.InputKeyCommand('Space'),
-        on_hold_begin=vlc_boost_begin,
-        on_hold_end=vlc_boost_end,
-        hold_delay_ms=350,
-        is_active=vlc_is_active,
-    )
-    keymap_vlc['D-' + KEY_FOOT_CENTER] = vlc_playback_pedal_down
-    keymap_vlc['U-' + KEY_FOOT_CENTER] = vlc_playback_pedal_up
+    bind_seek(KEY_FOOT_LEFT, 'LU2-', 'Left')
+    bind_seek(KEY_FOOT_RIGHT, 'RU2-', 'Right')
 
-    ### U0-B は短押しで再生・一時停止、長押し中は2倍速
-    vlc_playback_keyboard_down, vlc_playback_keyboard_up = create_hold_tap_handler(
-        on_tap=keymap.InputKeyCommand('Space'),
-        on_hold_begin=vlc_boost_begin,
-        on_hold_end=vlc_boost_end,
-        hold_delay_ms=350,
-        is_active=vlc_is_active,
-    )
+    # 解放時の修飾キーは押下時と異なることがある。左右のペダルも個別に扱う。
+    def bind_release(keytable, key, release, pedal_modifiers):
+        for mod in MOD_KEYS_COMBS:
+            for space, ime, pedal, colon in itertools.product(
+                    ('', 'U0-'), ('', 'U1-'), pedal_modifiers, ('', 'U3-')):
+                keytable['U-' + mod + space + ime + pedal + colon + key] = release
 
-    keymap_vlc['D-U0-B'] = vlc_playback_keyboard_down
-    keymap_vlc['U-U0-B'] = vlc_playback_keyboard_up
-    keymap_vlc['U-B'] = vlc_playback_keyboard_up # Space(U0)を先に離しても戻せるようにする
+    # 中央ペダルと Space+B の長押しが重なっても、最初と最後だけ速度を変える。
+    boosting = set()
 
-    # Splashtop
-    keymap_splashtop = keymap.defineWindowKeymap(exe_name='strwinclt.exe')
-    keymap_splashtop['O-(29)'] = '(29)'
-    keymap_splashtop['O-(28)'] = '(28)'
+    def bind_playback(key, trigger):
+        timer = None
+        window = None
 
-    # Minecraft
-    # ワンショットモディファイアの無効化と押されているときにずっと入力する様にした方がいいかも?
-    keymap_minecraft = keymap.defineWindowKeymap(exe_name='javaw.exe', window_text='Minecraft*')
-    keymap_minecraft['D-Space'] = 'D-Space'
-    keymap_minecraft['U-Space'] = 'U-Space'
+        def down():
+            nonlocal timer, window
+            if timer is not None:
+                return
+            window = ctypes.windll.user32.GetForegroundWindow()
 
-    # Grand Theft Auto V
-    keymap_gta5 = keymap.defineWindowKeymap(exe_name='GTA5.exe')
-    keymap_gta5['D-Space'] = 'D-Space'
-    keymap_gta5['U-Space'] = 'U-Space'
+            def hold():
+                if timer is not pending or not window or window != ctypes.windll.user32.GetForegroundWindow():
+                    return
+                if not boosting:
+                    with keymap.get_input_context() as ctx:
+                        for _ in range(10):
+                            ctx.send_key('CloseBracket')
+                boosting.add(key)
 
-    # Autodesk Fusion
-    keymap_fusion360 = keymap.defineWindowKeymap(exe_name='Fusion360.exe')
-    bind_hold_key(keymap_fusion360, KEY_FOOT_LEFT, 'S-MButton')
-    bind_hold_key(keymap_fusion360, KEY_FOOT_RIGHT, 'MButton')
+            pending = threading.Timer(0.35, lambda: keymap.call_on_main_thread(hold))
+            pending.daemon = True
+            timer = pending
+            pending.start()
 
-    # Cura
-    keymap_cura = keymap.defineWindowKeymap(exe_name='UltiMaker-Cura.exe')
-    bind_hold_key(keymap_cura, KEY_FOOT_LEFT, 'RButton')
-    bind_hold_key(keymap_cura, KEY_FOOT_RIGHT, 'MButton')
+        def up():
+            nonlocal timer
+            if timer is None:
+                # 通常の B は長押し処理を開始していないので、解放を送る。
+                if key == 'B':
+                    with keymap.get_input_context() as ctx:
+                        ctx.send_key('U-B')
+                return
+            timer.cancel()
+            timer = None
+            was_holding = key in boosting
+            boosting.discard(key)
+            if not window or window != ctypes.windll.user32.GetForegroundWindow():
+                return
+            if was_holding and boosting:
+                return
+            with keymap.get_input_context() as ctx:
+                if was_holding:
+                    ctx.send_text('=')
+                else:
+                    ctx.send_key('Space')
 
-    # PrusaSlicer
-    keymap_prusa_slicer = keymap.defineWindowKeymap(exe_name='prusa-slicer.exe')
-    bind_hold_key(keymap_prusa_slicer, KEY_FOOT_LEFT, 'LButton')
-    bind_hold_key(keymap_prusa_slicer, KEY_FOOT_RIGHT, 'MButton')
+        keytable_vlc['D-' + trigger] = down
+        bind_release(keytable_vlc, key, up, ('', 'LU2-', 'RU2-', 'LU2-RU2-'))
 
-    # GnuCash
-    keymap_gnucash = keymap.defineWindowKeymap(exe_name='gnucash.exe')
-    keymap_gnucash['C-V'] = 'S-Insert' # Ctrlのショートカットキーが効かないのでCtrl-Vの代わりにShift-Insertを入力する
+    bind_playback(KEY_FOOT_CENTER, KEY_FOOT_CENTER)
+    bind_playback('B', 'U0-B')
 
-    # Visual Studio Code
-    keymap_vsc = keymap.defineWindowKeymap(exe_name='Code.exe')
-    keymap_vsc['U0-C'] = 'C-S-Tab'
-    keymap_vsc['U0-V'] = 'C-Tab'
-    keymap_vsc['U0-Slash'] = 'C-S-P' # コマンドパレット
+    keytable_splashtop = keymap.define_keytable(app='strwinclt')
+    keytable_splashtop['O-(29)'] = '(29)'
+    keytable_splashtop['O-(28)'] = '(28)'
 
-    # Menu item list
-    other_items = [
-        ("Quote clipboard",    quoteClipboardText),
-        ("Indent clipboard",   indentClipboardText),
-        ("Unindent clipboard", unindentClipboardText),
-        ("To Half-Width",      toHalfWidthClipboardText),
-        ("To Full-Width",      toFullWidthClipboardText),
-        ("Edit config.py",     keymap.command_EditConfig),
-        ("Reload config.py",   keymap.command_ReloadConfig),
-    ]
+    # ゲームでは Space の押下と解放を送り、単押しによる二重入力を防ぐ。
+    keytable_minecraft = keymap.define_keytable(app='javaw', title='Minecraft*')
+    keytable_gta5 = keymap.define_keytable(app='GTA5')
+    for keytable_game in (keytable_minecraft, keytable_gta5):
+        keytable_game['O-Space'] = lambda: None
+        keytable_game['D-Space'] = 'D-Space'
+        keytable_game['U-Space'] = 'U-Space'
 
-    # Clipboard history list extensions
-    keymap.cblisters += [
-        ("Others", cblister_FixedPhrase(other_items)),
-    ]
+    keytable_gnucash = keymap.define_keytable(app='gnucash')
+    keytable_gnucash['C-V'] = 'S-Insert'
+
+    keytable_vsc = keymap.define_keytable(app='Code')
+    keytable_vsc['U0-C'] = 'C-S-Tab'
+    keytable_vsc['U0-V'] = 'C-Tab'
+    keytable_vsc['U0-Slash'] = 'C-S-P' # コマンドパレット
+
+    # ペダルを踏んだアプリからフォーカスが移っても、離した時に入力を解除する。
+    held_pedals = {}
+
+    def bind_pedal(keytable, pedal, output, mouse=False, shift=False):
+        def send(down):
+            with keymap.get_input_context() as ctx:
+                if shift and down:
+                    ctx.send_key('D-LShift')
+                if mouse:
+                    ctx.send_mouse_button(output, down=down)
+                else:
+                    ctx.send_key(('D-' if down else 'U-') + output)
+                if shift and not down:
+                    ctx.send_key('U-LShift')
+
+        def press():
+            if pedal not in held_pedals:
+                held_pedals[pedal] = send
+                send(True)
+            elif not mouse and held_pedals[pedal] is send:
+                send(True)
+
+        side = 'LU2-' if pedal == KEY_FOOT_LEFT else 'RU2-'
+        keytable['O-' + pedal] = lambda: None
+        keytable['D-' + pedal] = press
+        keytable['D-' + side + pedal] = press
+
+    def release_pedal(pedal):
+        def release():
+            send = held_pedals.pop(pedal, None)
+            if send:
+                send(False)
+        return release
+
+    for pedal, opposite in ((KEY_FOOT_LEFT, 'RU2-'), (KEY_FOOT_RIGHT, 'LU2-')):
+        bind_release(keytable_global, pedal, release_pedal(pedal), ('', opposite))
+
+    keytable_player = keymap.define_keytable(app='mpc-be64|Whirligig')
+    bind_pedal(keytable_player, KEY_FOOT_LEFT, 'Left')
+    bind_pedal(keytable_player, KEY_FOOT_RIGHT, 'Right')
+
+    keytable_fusion = keymap.define_keytable(app='Fusion360')
+    bind_pedal(keytable_fusion, KEY_FOOT_LEFT, 'middle', mouse=True, shift=True)
+    bind_pedal(keytable_fusion, KEY_FOOT_RIGHT, 'middle', mouse=True)
+
+    keytable_cura = keymap.define_keytable(app='UltiMaker-Cura')
+    bind_pedal(keytable_cura, KEY_FOOT_LEFT, 'right', mouse=True)
+    bind_pedal(keytable_cura, KEY_FOOT_RIGHT, 'middle', mouse=True)
+
+    keytable_prusa = keymap.define_keytable(app='prusa-slicer')
+    bind_pedal(keytable_prusa, KEY_FOOT_LEFT, 'left', mouse=True)
+    bind_pedal(keytable_prusa, KEY_FOOT_RIGHT, 'middle', mouse=True)
