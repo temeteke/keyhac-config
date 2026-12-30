@@ -1,13 +1,21 @@
+# WSL では Windows コマンドをローカルドライブから実行して環境変数を取得する。
+# UNC パスの警告と外部ツールへの依存を避ける。
+wsl_path = $(shell if command -v wslpath >/dev/null && command -v cmd.exe >/dev/null; then \
+	value=$$(cd /mnt/c && cmd.exe /d /c 'echo %$(1)%') && \
+	value=$$(printf '%s' "$$value" | tr -d '\r') && \
+	test -n "$$value" && test "$$value" != '%$(1)%' && \
+	wslpath "$$value$(2)"; fi)
+
 DIRS = \
 	$(shell which cygpath > /dev/null 2>&1 && cygpath "${APPDATA}\\keyhac") \
-	$(shell command -v wslpath >/dev/null && command -v wslvar >/dev/null && appdata=$$(wslvar APPDATA) && wslpath "$$appdata\\keyhac") \
+	$(call wsl_path,APPDATA,\keyhac) \
 	$(shell which cygpath > /dev/null 2>&1 && cygpath "\\app\\keyhac") \
 	/mnt/c/app/keyhac
 EXISTING_DIRS = $(foreach dir,$(DIRS),$(shell [ -d $(dir) ] && echo $(dir)))
 DIR = $(word 1, $(EXISTING_DIRS))
 
 # Keyhac 2 は Windows ユーザーのホームを使用する。
-WINDOWS_HOME ?= $(shell if command -v cygpath >/dev/null && test -n "$$USERPROFILE"; then cygpath "$$USERPROFILE"; elif command -v wslpath >/dev/null && command -v wslvar >/dev/null; then profile=$$(wslvar USERPROFILE) && test -n "$$profile" && wslpath "$$profile"; fi)
+WINDOWS_HOME ?= $(or $(shell if command -v cygpath >/dev/null && test -n "$$USERPROFILE"; then cygpath "$$USERPROFILE"; fi),$(call wsl_path,USERPROFILE))
 DIR2 ?= $(if $(WINDOWS_HOME),$(WINDOWS_HOME)/.keyhac)
 
 .PHONY: all install install-config uninstall uninstall-config install-config-legacy uninstall-config-legacy
